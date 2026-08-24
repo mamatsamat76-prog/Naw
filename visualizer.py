@@ -21,6 +21,7 @@ import bisect
 import io
 import json
 import math
+import re
 import statistics
 import sys
 import urllib.request
@@ -46,6 +47,8 @@ except ImportError as e:
 # --- CONFIGURATION DEFAULTS ---
 DEFAULT_FPS = 30
 DEFAULT_DURATION = 30
+MIN_DURATION_SECONDS = 10
+MAX_DURATION_SECONDS = 300
 DEFAULT_TAIL_KM = 500
 THEME_COLOR = '#e90064'
 HEAD_COLOR = '#24191d'
@@ -54,6 +57,11 @@ TEXT_PRIMARY_COLOR = '#24191d'
 TEXT_SECONDARY_COLOR = '#5c4b52'
 MAP_ATTRIBUTION = '© OpenStreetMap contributors  © CARTO'
 TILE_URL = "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"
+TILE_FETCH_TIMEOUT_SECONDS = 10
+TILE_FETCH_ATTEMPTS = 2
+# Isolated misses degrade to a blank tile, but a map this broken means the
+# network is down and the video would be mostly empty, so stop instead.
+MAX_FAILED_TILES = 8
 
 OUTRO_SECONDS = 1.5
 OUTRO_TRANSITION_SECONDS = 1.0
@@ -76,6 +84,10 @@ class FfmpegUnavailableError(TimelineCliError):
     """Raised when Matplotlib cannot find a configured ffmpeg executable."""
 
 
+class MapTileUnavailableError(TimelineCliError):
+    """Raised when too many map tiles fail to load to render an accurate map."""
+
+
 # Camera behavior matches the Android renderer defaults and options.
 CAMERA_MOVEMENTS = {
     'fixed': dict(context_fraction=0.10, minimum_context_km=25.0, maximum_context_km=350.0,
@@ -94,7 +106,6 @@ CAMERA_MOVEMENTS = {
 
 COMPRESSION_EXPONENTS = {
     'off': 1.00,
-    'gentle': 0.92,
     'balanced': 0.85,
     'strong': 0.75,
     'stronger': 0.65,
@@ -118,6 +129,16 @@ TRIP_DETECTION_ENUM = ['conservative', 'balanced', 'sensitive']
 LOCAL_FRAMING_ENUM = ['off', 'balanced', 'close']
 LONG_TRIP_COMPRESSION_ENUM = ['off', 'balanced', 'strong', 'stronger']
 
+# Preset token wire format, mirroring PresetCodec.kt. 0xA2 carries the video
+# duration in bytes 3 and 4; 0xA1 is the older three-byte layout that predates
+# the duration field and decodes to DEFAULT_DURATION.
+PRESET_FORMAT = 0xA2
+PRESET_LEGACY_FORMAT = 0xA1
+PRESET_MIN_BYTES = 3
+PRESET_MAX_BYTES = 8
+PRESET_MAX_TOKEN_LENGTH = 24
+PRESET_TOKEN_PATTERN = re.compile(r'^[A-Za-z0-9_-]+$')
+
 TRANSFER_PADDING = 2.8
 CAMERA_TRACK_SAMPLES = 480
 CAMERA_DEAD_ZONE_HALF = 0.20
@@ -126,7 +147,12 @@ MIN_TRANSFER_THRESHOLD_KM = 60.0
 MAX_TRANSFER_THRESHOLD_KM = 120.0
 TRANSFER_TO_TYPICAL_RATIO = 3.0
 DEVIATION_MULTIPLIER = 6.0
-MIN_CONTEXT_KM = 15.0
+
+# Numeric floor for the transfer-arrival logarithmic blend below, matching
+# MIN_CONTEXT_KM in TimelinePainter.kt. It only exists to keep log() away from
+# zero and must stay far smaller than any real leg length. The per-movement
+# framing minimums live in CAMERA_MOVEMENTS['...']['minimum_context_km'].
+LOG_FLOOR_KM = 0.001
 
 # Web Mercator Constants
 R_EARTH = 6378137.0
@@ -144,18 +170,20 @@ class PresetValues:
         trip_detection: str = "balanced",
         local_framing: str = "balanced",
         long_trip_compression: str = "balanced",
+        duration_seconds: int = DEFAULT_DURATION,
     ):
         self.camera_movement = camera_movement
         self.aspect_ratio = aspect_ratio
         self.trip_detection = trip_detection
         self.local_framing = local_framing
         self.long_trip_compression = long_trip_compression
+        self.duration_seconds = duration_seconds
 
     def __repr__(self) -> str:
         return (
             f"PresetValues(camera={self.camera_movement}, aspect={self.aspect_ratio}, "
             f"trip={self.trip_detection}, framing={self.local_framing}, "
-            f"pacing={self.long_trip_compression})"
+            f"pacing={self.long_trip_compression}, duration={self.duration_seconds}s)"
         )
 
 
@@ -166,13 +194,22 @@ def encode_preset(values: PresetValues) -> str:
     framing_ord = LOCAL_FRAMING_ENUM.index(values.local_framing)
     comp_ord = LONG_TRIP_COMPRESSION_ENUM.index(values.long_trip_compression)
     packed = cam_ord | (aspect_ord << 2) | (trip_ord << 4) | (framing_ord << 6)
-    raw_bytes = bytes([0xA1, packed, comp_ord])
+    duration = values.duration_seconds
+    raw_bytes = bytes([
+        PRESET_FORMAT,
+        packed,
+        comp_ord,
+        duration & 0xFF,
+        (duration >> 8) & 0xFF,
+    ])
     return base64.urlsafe_b64encode(raw_bytes).decode('ascii').rstrip('=')
 
 
 def decode_preset(token: str) -> Optional[PresetValues]:
     token = token.strip()
-    if not token or len(token) > 16:
+    if not token or len(token) > PRESET_MAX_TOKEN_LENGTH:
+        return None
+    if not PRESET_TOKEN_PATTERN.match(token):
         return None
     pad_len = (4 - len(token) % 4) % 4
     padded = token + ('=' * pad_len)
@@ -180,9 +217,10 @@ def decode_preset(token: str) -> Optional[PresetValues]:
         raw_bytes = base64.urlsafe_b64decode(padded)
     except Exception:
         return None
-    if len(raw_bytes) < 3 or len(raw_bytes) > 8:
+    if len(raw_bytes) < PRESET_MIN_BYTES or len(raw_bytes) > PRESET_MAX_BYTES:
         return None
-    if raw_bytes[0] != 0xA1:
+    preset_format = raw_bytes[0]
+    if preset_format not in (PRESET_FORMAT, PRESET_LEGACY_FORMAT):
         return None
     packed = raw_bytes[1]
     cam_idx = packed & 0b11
@@ -198,12 +236,21 @@ def decode_preset(token: str) -> Optional[PresetValues]:
         or comp_idx >= len(LONG_TRIP_COMPRESSION_ENUM)
     ):
         return None
+    if preset_format == PRESET_FORMAT:
+        if len(raw_bytes) < 5:
+            return None
+        duration_seconds = raw_bytes[3] | (raw_bytes[4] << 8)
+        if not MIN_DURATION_SECONDS <= duration_seconds <= MAX_DURATION_SECONDS:
+            return None
+    else:
+        duration_seconds = DEFAULT_DURATION
     return PresetValues(
         camera_movement=CAMERA_MOVEMENT_ENUM[cam_idx],
         aspect_ratio=ASPECT_RATIO_ENUM[aspect_idx],
         trip_detection=TRIP_DETECTION_ENUM[trip_idx],
         local_framing=LOCAL_FRAMING_ENUM[framing_idx],
         long_trip_compression=LONG_TRIP_COMPRESSION_ENUM[comp_idx],
+        duration_seconds=duration_seconds,
     )
 
 
@@ -503,22 +550,42 @@ def tile_to_bounds_meters(xtile: int, ytile: int, zoom: int) -> Tuple[float, flo
 
 
 TILE_CACHE: Dict[Tuple[int, int, int], Image.Image] = {}
+FAILED_TILES: set = set()
 
 
 def fetch_tile_img(x: int, y: int, z: int) -> Image.Image:
+    """Return one map tile, reusing the process-lifetime cache.
+
+    A tile that cannot be fetched is cached as a blank placeholder so the frame
+    loop reuses it instead of repeating a request that already failed. Once more
+    than MAX_FAILED_TILES distinct tiles are missing, the map is too incomplete
+    to be worth encoding and the export stops.
+    """
     key = (x, y, z)
-    if key in TILE_CACHE:
-        return TILE_CACHE[key]
+    cached = TILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     url = TILE_URL.format(z=z, x=x, y=y)
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': "Mozilla/5.0"})
-        with urllib.request.urlopen(req) as response:
-            img = Image.open(io.BytesIO(response.read())).convert('RGB')
-            TILE_CACHE[key] = img
-            return img
-    except Exception:
-        fallback = Image.new('RGB', (256, 256), (240, 240, 240))
-        return fallback
+    for attempt in range(TILE_FETCH_ATTEMPTS):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=TILE_FETCH_TIMEOUT_SECONDS) as response:
+                img = Image.open(io.BytesIO(response.read())).convert('RGB')
+                TILE_CACHE[key] = img
+                return img
+        except Exception:
+            continue
+
+    FAILED_TILES.add(key)
+    if len(FAILED_TILES) > MAX_FAILED_TILES:
+        raise MapTileUnavailableError(
+            f"Could not load {len(FAILED_TILES)} map tiles from the tile server. "
+            "Check the network connection and try again.",
+        )
+    fallback = Image.new('RGB', (256, 256), (240, 240, 240))
+    TILE_CACHE[key] = fallback
+    return fallback
 
 
 def get_map_image(
@@ -850,8 +917,8 @@ def raw_camera_sample(
         leg_len = leg[1] - leg[0]
         if transfer_arrival_blend > 0:
             arrival_ctx = min(proportional_context, (next_local_leg[1] - next_local_leg[0]) if next_local_leg else proportional_context)
-            arrival_ctx = max(MIN_CONTEXT_KM, arrival_ctx)
-            context = math.exp(lerp(math.log(max(MIN_CONTEXT_KM, leg_len)), math.log(arrival_ctx), transfer_arrival_blend))
+            arrival_ctx = max(LOG_FLOOR_KM, arrival_ctx)
+            context = math.exp(lerp(math.log(max(LOG_FLOOR_KM, leg_len)), math.log(arrival_ctx), transfer_arrival_blend))
             padding = lerp(TRANSFER_PADDING, movement['padding'] * framing['padding_multiplier'], transfer_arrival_blend)
         else:
             context = leg_len
@@ -974,7 +1041,7 @@ def calculate_overview_viewport(
 def resolve_title_template(
     template: str, year_label: str = "", name: str = "", fallback: str = "My Trips"
 ) -> str:
-    resolved = template.replace("{year}", year_label).replace("{name}", name.strip()).trim() if hasattr(template, "trim") else template.replace("{year}", year_label).replace("{name}", name.strip()).strip()
+    resolved = template.replace("{year}", year_label).replace("{name}", name.strip()).strip()
     return resolved if resolved else fallback
 
 
@@ -1015,7 +1082,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument('--camera-movement', '-c', choices=CAMERA_MOVEMENTS.keys(), default='steady',
                         help="Camera behavior: fixed, steady, dynamic, or close_up")
     parser.add_argument('--long-trip-compression', '-p', choices=COMPRESSION_EXPONENTS.keys(), default='balanced',
-                        help="Timing compression: off, gentle, balanced, strong, or stronger")
+                        help="Timing compression: off, balanced, strong, or stronger")
     parser.add_argument('--trip-detection', choices=TRIP_DETECTION_MULTIPLIERS.keys(), default='balanced',
                         help="Trip detection sensitivity: conservative, balanced, sensitive")
     parser.add_argument('--local-framing', choices=LOCAL_FRAMING_SETTINGS.keys(), default='balanced',
@@ -1061,6 +1128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.trip_detection = preset_values.trip_detection
             args.local_framing = preset_values.local_framing
             args.long_trip_compression = preset_values.long_trip_compression
+            args.duration = preset_values.duration_seconds
             print(f"Applied preset token '{args.preset}': {preset_values}")
         else:
             print(f"Warning: Invalid preset token '{args.preset}', using command-line arguments.", file=sys.stderr)
@@ -1268,7 +1336,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ani = animation.FuncAnimation(fig, update, frames=len(frame_data), blit=False)
 
     print(f"Saving to {args.output}...")
-    ani.save(args.output, writer='ffmpeg', fps=fps, dpi=100)
+    try:
+        ani.save(args.output, writer='ffmpeg', fps=fps, dpi=100)
+    except TimelineCliError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     print("Done!")
     return 0
 
